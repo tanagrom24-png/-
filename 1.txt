@@ -1,0 +1,190 @@
+import threading
+import time
+import tkinter as tk
+import winsound
+import numpy as np
+import sounddevice as sd
+
+# --- НАЛАШТУВАННЯ ---
+CALIBRATION_OFFSET = 95.0  # Підлаштування під конкретний мікрофон
+THRESHOLDS = {
+    "normal": 60,     # До 60 дБ: Нормально (зелений)
+    "above": 70,      # 60–70 дБ: Вище норми (помаранчевий)
+    "very_loud": 80,  # 70–80 дБ: Дуже голосно (червоний)
+    # 80+ дБ: Над. голосно (бордовий + сигнал)
+}
+
+COLORS = {
+    "normal": "#7CB342",
+    "above": "#FF8A3D",
+    "very_loud": "#F44336",
+    "extreme": "#880E4F",
+    "inactive": "#F2F2F2",
+}
+
+BEEP_COOLDOWN = 2.0
+
+
+class VoiceMeterApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Voice Meter")
+        self.root.attributes("-topmost", True)
+        self.root.overrideredirect(True)
+        self.root.attributes("-alpha", 0.94)
+
+        self.width = 64
+        self.height = 200
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        self.root.geometry(
+            f"{self.width}x{self.height}+{screen_w - self.width - 24}+{screen_h - self.height - 64}"
+        )
+
+        self.canvas = tk.Canvas(
+            root,
+            width=self.width,
+            height=self.height,
+            bg="#FFFFFF",
+            highlightthickness=2,
+            highlightbackground="#000000",
+        )
+        self.canvas.pack()
+
+        h_part = (self.height - 20) / 4
+        zones = [
+            ("extreme", 2, h_part),
+            ("very_loud", 2 + h_part, 2 + h_part * 2),
+            ("above", 2 + h_part * 2, 2 + h_part * 3),
+            ("normal", 2 + h_part * 3, 2 + h_part * 4),
+        ]
+
+        self.rects = {}
+        self.hatches = {}
+        for key, y1, y2 in zones:
+            rect = self.canvas.create_rectangle(
+                2, y1, self.width - 2, y2,
+                fill=COLORS["inactive"], outline="#000000", width=1.5
+            )
+            self.rects[key] = rect
+            self.hatches[key] = self._create_hatch(2, y1, self.width - 2, y2, COLORS["inactive"])
+
+        self.db_text = self.canvas.create_text(
+            self.width / 2, self.height - 10,
+            text="0 дБ", font=("Arial", 9, "bold"), fill="#111111"
+        )
+
+        self.canvas.bind("<Button-1>", self.start_move)
+        self.canvas.bind("<B1-Motion>", self.do_move)
+        self.canvas.bind("<Button-3>", lambda e: self.close_app())
+
+        self.current_db = 0.0
+        self.last_beep_time = 0.0
+        self.running = True
+        self.stream = None
+        self._start_audio()
+        self.update_ui()
+
+    def _create_hatch(self, x1, y1, x2, y2, color):
+        lines = []
+        step = 11
+        y = y1 + 6
+        while y < y2 - 2:
+            x = x1 + 6
+            while x < x2 - 4:
+                lines.append(self.canvas.create_line(x, y + 5, x + 5, y, fill=color, width=1.5))
+                x += step
+            y += step
+        return lines
+
+    def _set_zone(self, key, active):
+        fill = COLORS[key] if active else COLORS["inactive"]
+        hatch_color = "#FFFFFF" if active else "#D8D8D8"
+        self.canvas.itemconfig(self.rects[key], fill=fill)
+        for line_id in self.hatches[key]:
+            self.canvas.itemconfig(line_id, fill=hatch_color)
+
+    def _start_audio(self):
+        try:
+            self.stream = sd.InputStream(
+                callback=self.audio_callback,
+                channels=1,
+                samplerate=44100,
+                blocksize=2048,
+            )
+            self.stream.start()
+        except Exception:
+            self.stream = None
+
+    def start_move(self, event):
+        self.x = event.x
+        self.y = event.y
+
+    def do_move(self, event):
+        x = self.root.winfo_x() + (event.x - self.x)
+        y = self.root.winfo_y() + (event.y - self.y)
+        self.root.geometry(f"+{x}+{y}")
+
+    def audio_callback(self, indata, frames, time_info, status):
+        samples = indata[:, 0]
+        # Легкий високочастотний акцент для зменшення гулу ПК/вентиляторів
+        diff = np.diff(samples, prepend=samples[0])
+        weighted = 0.75 * samples + 0.45 * diff
+        rms = float(np.sqrt(np.mean(weighted ** 2)))
+
+        if rms > 1e-6:
+            dbfs = 20.0 * np.log10(rms)
+            db_spl = max(0.0, dbfs + CALIBRATION_OFFSET)
+        else:
+            db_spl = 0.0
+
+        self.current_db = self.current_db * 0.65 + db_spl * 0.35
+
+    def play_alert(self):
+        def beep():
+            try:
+                winsound.Beep(1100, 180)
+            except Exception:
+                pass
+        threading.Thread(target=beep, daemon=True).start()
+
+    def update_ui(self):
+        if not self.running:
+            return
+
+        db = self.current_db
+        self.canvas.itemconfig(self.db_text, text=f"{int(db)} дБ")
+
+        active_normal = db > 15
+        active_above = db >= THRESHOLDS["normal"]
+        active_very_loud = db >= THRESHOLDS["above"]
+        active_extreme = db >= THRESHOLDS["very_loud"]
+
+        self._set_zone("normal", active_normal)
+        self._set_zone("above", active_above)
+        self._set_zone("very_loud", active_very_loud)
+        self._set_zone("extreme", active_extreme)
+
+        if active_extreme:
+            now = time.time()
+            if now - self.last_beep_time >= BEEP_COOLDOWN:
+                self.last_beep_time = now
+                self.play_alert()
+
+        self.root.after(60, self.update_ui)
+
+    def close_app(self):
+        self.running = False
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = VoiceMeterApp(root)
+    root.mainloop()
